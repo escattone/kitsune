@@ -18,15 +18,22 @@ probed against the live instance anonymously on 2026-08-12, so it reflects what
 we can actually reach, not just what Khoros documents.
 
 Endpoint: `GET https://connect.mozilla.org/api/2.0/search?q=<LiQL>`
-No credentials needed for public content, post bodies included.
+Every call must carry our API token in the `x-khoros-api-access` header. With
+that, public content needs no login, post bodies included.
 
 ## Running the export
 
-One command:
+Set the API token, then one command:
 
 ```
+export KHOROS_API_TOKEN=$(security find-generic-password -s khoros-connect-api-token -w)
 uv run scripts/connect_export.py refresh
 ```
+
+The token is required. Cloudflare sits in front of Connect and answers any API
+call without it with a 403 bot check (`cf-mitigated: challenge`), before Khoros
+sees the request. Khoros issued the token; it says nothing about who is
+calling, so it does not replace the sign-in below.
 
 That clears the old data, fetches everything, and loads it into BigQuery and the
 GCS bucket. **Ten to eleven hours**, of which six or seven is kudos — one
@@ -942,8 +949,9 @@ it said before.
 
 ## Rate limiting
 
-Khoros publishes no rate limit for the Community API and sends no rate-limit
-headers. A 429 is the only signal you get.
+Khoros limits API calls to **600 requests per 5 minutes from each IP address**,
+so 2 a second. It sends no rate-limit headers, so a 429 is the only signal you
+get.
 
 **It throttles more often than you would expect.** On a long run at roughly 4
 requests a second, about **one request in seven** came back 429 — 414 of 2,914
@@ -967,9 +975,10 @@ wait = min(max(float(retry_after), 2 ** attempt), 300)
 
 **Image downloads are governed separately.** A full sweep of the image set —
 about 14,500 files at the time — pulled at six concurrent workers, roughly 12
-requests a second, produced zero 429s. Those
-come through Cloudflare (`cf-cache-status` is present on the response) while the
-API does not, so CDN throughput says nothing about what the API will tolerate.
+requests a second, produced zero 429s. Image URLs also need no API token and
+get no bot check (checked 2026-12-01), so image throughput says nothing about
+what the API will tolerate. That sweep predates the API token, and the rate has
+not been measured again since.
 
 ## users — the full roster needs an account
 
@@ -1001,8 +1010,9 @@ POST /restapi/vc/authentication/sessions/login
      user.login=<login>  user.password=<password>
 ```
 
-The key arrives at `response.value.$` and goes on v2 calls as the
-`li-api-session-key` header. Set `KHOROS_USER` and `KHOROS_PASSWORD` and the
+The sign-in call needs the `x-khoros-api-access` header like any other. The key
+arrives at `response.value.$` and goes on v2 calls as the `li-api-session-key`
+header, alongside the API token. Set `KHOROS_USER` and `KHOROS_PASSWORD` and the
 script does this itself, or set `KHOROS_SESSION_KEY` to supply one directly.
 
 Two undocumented limits, both of which produce confusing errors:

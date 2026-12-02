@@ -4,8 +4,13 @@
 A clean export straight from the API -- messages plus the related tables --
 independent of the Fivetran event data in BigQuery.
 
-No credentials needed. Everything public on Connect is served to anonymous
-callers, post bodies included.
+Needs KHOROS_API_TOKEN, the access token Khoros issued us. Cloudflare turns away
+any API call without it:
+
+    export KHOROS_API_TOKEN=$(security find-generic-password -s khoros-connect-api-token -w)
+
+That is enough for everything public on Connect, post bodies included. Email
+and sso_id also need an account -- see fetch-users.
 
 Tables it produces:
     messages          one row per post, 53 fields, including body HTML
@@ -86,6 +91,11 @@ GCS_BUCKET = "gs://sumo-prod-prod-connect-images"
 DEFAULT_OUT = Path.home() / "connect-export"
 
 LIQL_LIMIT = 1000  # Khoros caps LIMIT at 1000.
+# Cloudflare turns away any API call that doesn't carry our token in this header.
+API_TOKEN_HEADER = "x-khoros-api-access"
+# Khoros allows 600 API requests per 5 minutes from one IP address, so 2 a
+# second. The pause plus about 0.23s of latency keeps us near 1.4.
+#
 # 0.25s draws a 429 on roughly one request in seven; 0.5s draws none at all.
 # The retries cope either way, and the shorter pause is barely faster once the
 # retry waits are counted -- about 0.70s per request against 0.80s -- so the
@@ -194,6 +204,12 @@ class KhorosError(RuntimeError):
     pass
 
 
+def raise_if_blocked(response):
+    """Say so plainly when Cloudflare answered instead of Khoros."""
+    if response.status_code == 403 and response.headers.get("cf-mitigated"):
+        raise KhorosError("Cloudflare blocked the request -- check KHOROS_API_TOKEN")
+
+
 def backoff_seconds(response, attempt):
     """How long to wait before retrying, doubling with each attempt.
 
@@ -214,10 +230,11 @@ def backoff_seconds(response, attempt):
 
 
 class KhorosClient:
-    def __init__(self, domain, session_key=None):
+    def __init__(self, domain, api_token, session_key=None):
         self.base = f"https://{domain}/api/2.0"
         self.session = requests.Session()
         self.session.headers["Accept"] = "application/json"
+        self.session.headers[API_TOKEN_HEADER] = api_token
         # Anonymous is fine for public content; only send a key if we have one.
         self.authenticated = bool(session_key)
         if session_key:
@@ -249,6 +266,7 @@ class KhorosClient:
                 time.sleep(wait)
                 continue
 
+            raise_if_blocked(response)
             response.raise_for_status()
             payload = response.json()
 
@@ -1161,9 +1179,10 @@ def preflight(args, domain):
         response = requests.get(
             f"https://{domain}/api/2.0/search",
             params={"q": "SELECT id FROM boards LIMIT 1"},
-            headers={"Accept": "application/json"},
+            headers={"Accept": "application/json", API_TOKEN_HEADER: get_api_token()},
             timeout=30,
         )
+        raise_if_blocked(response)
         response.raise_for_status()
         if response.json().get("status") != "success":
             raise KhorosError(response.json().get("message"))
@@ -1487,7 +1506,27 @@ def cmd_refresh(client, args):
     print(f"\nrefresh finished in {(time.monotonic() - started) / 60:.0f} min")
 
 
-def sign_in(domain, login, password):
+def get_api_token():
+    """The access token Khoros issued us, which every API call must carry.
+
+    Cloudflare sits in front of Connect and answers an API call without it with
+    a 403 bot check, before Khoros ever sees the request. The token says
+    nothing about who is calling -- that is the session key's job, see
+    get_session_key. Image downloads don't need it.
+    """
+    # Stripped because requests rejects a header with a stray space, and its
+    # error message prints the token.
+    token = os.environ.get("KHOROS_API_TOKEN", "").strip()
+    if not token:
+        raise SystemExit(
+            "set KHOROS_API_TOKEN -- Connect turns away API calls without it:\n\n"
+            "    export KHOROS_API_TOKEN="
+            "$(security find-generic-password -s khoros-connect-api-token -w)"
+        )
+    return token
+
+
+def sign_in(domain, login, password, api_token):
     """Trade a username and password for a session key.
 
     The v2 API has no sign-in endpoint -- this one lives on the older v1 REST
@@ -1506,8 +1545,10 @@ def sign_in(domain, login, password):
         f"https://{domain}/restapi/vc/authentication/sessions/login",
         params={"restapi.response_format": "json"},
         data={"user.login": login, "user.password": password},
+        headers={API_TOKEN_HEADER: api_token},
         timeout=30,
     )
+    raise_if_blocked(response)
     response.raise_for_status()
     body = response.json().get("response", {})
     if body.get("status") != "success":
@@ -1520,7 +1561,7 @@ def sign_in(domain, login, password):
     return key
 
 
-def get_session_key():
+def get_session_key(api_token):
     """A session key, or None to call the API anonymously.
 
     Anonymous covers every public board, which is all the content export needs.
@@ -1532,7 +1573,7 @@ def get_session_key():
     shell history:
 
         export KHOROS_USER=connectx
-        export KHOROS_PASSWORD=$(security find-generic-password -s khoros -w)
+        export KHOROS_PASSWORD=$(security find-generic-password -s khoros-connectx -w)
     """
     key = os.environ.get("KHOROS_SESSION_KEY")
     if key:
@@ -1544,7 +1585,7 @@ def get_session_key():
         return None
 
     domain = os.environ.get("KHOROS_DOMAIN", "connect.mozilla.org")
-    key = sign_in(domain, login, password)
+    key = sign_in(domain, login, password, api_token)
     print(f"signed in as {login}")
     return key
 
@@ -1666,7 +1707,10 @@ def main():
     }
     # `load` only talks to Google and `clean` only touches local files.
     offline = {"load", "clean"}
-    client = None if args.command in offline else KhorosClient(domain, get_session_key())
+    client = None
+    if args.command not in offline:
+        api_token = get_api_token()
+        client = KhorosClient(domain, api_token, get_session_key(api_token))
 
     handlers[args.command](client, args)
 
